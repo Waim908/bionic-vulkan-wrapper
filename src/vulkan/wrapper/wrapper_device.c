@@ -56,13 +56,10 @@ static void InterceptorState_Cleanup(InterceptorState* state);
 const struct vk_device_extension_table wrapper_device_extensions =
 {
    .KHR_swapchain = true,
-   .EXT_swapchain_maintenance1 = true,
    .KHR_swapchain_mutable_format = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
    .EXT_display_control = true,
 #endif
-   .KHR_present_id = true,
-   .KHR_present_wait = true,
    .KHR_dynamic_rendering = true,
    .KHR_incremental_present = true,
    .EXT_map_memory_placed = true,
@@ -70,6 +67,16 @@ const struct vk_device_extension_table wrapper_device_extensions =
    .KHR_map_memory2 = true,
 };
 
+/*
+ * 这三个扩展需要 swapchain 在真正上屏时回报自己的语义：present id 要一个
+ * 单调递增号、present wait 要能等到那个号、swapchain maintenance 要让
+ * present 带上 fence/新 present mode。本 wrapper 的 swapchain 由
+ * wsi_winfusion 自己实现（attach + commit 后就返回），一条都给不了。
+ *
+ * 广告出去而实现不了，DXVK 2.x 会拿它做呈现同步，然后在第一次
+ * vkQueuePresentKHR 上直接失败；DXVK 1.10.3 不用它们，所以只有旧版能跑。
+ * 这里一并从广告列表里摘掉，客户端自然回落成普通 present。
+ */
 const struct vk_device_extension_table wrapper_filter_extensions =
 {
    .EXT_hdr_metadata = true,
@@ -77,6 +84,9 @@ const struct vk_device_extension_table wrapper_filter_extensions =
    // .KHR_shader_float_controls = true, // per @bylaws, this only affects Qualcomm
    .KHR_shared_presentable_image = true,
    .EXT_image_compression_control_swapchain = true,
+   .EXT_swapchain_maintenance1 = true,
+   .KHR_present_id = true,
+   .KHR_present_wait = true,
 };
 
 static void

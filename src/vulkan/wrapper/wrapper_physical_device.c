@@ -55,13 +55,11 @@ wrapper_setup_device_extensions(struct wrapper_physical_device *pdevice) {
          exts->extensions[idx] = true;
    }
 
-   exts->KHR_present_wait = exts->KHR_timeline_semaphore;
-   if (CHECK_FLAG("NO_PRESENT_WAIT")) {
-      if (exts->KHR_present_wait) {
-         WLOG("Disabling KHR_present_wait, some drivers misreport KHR_timeline_semaphore support (e.g. Adreno 6XX, disable by setting NO_PRESENT_WAIT=0)");
-         exts->KHR_present_wait = false;
-      }
-   }
+   /* present id / present wait 已经被 wrapper_filter_extensions 挡掉，这里不再
+    * 按 timeline semaphore 把 present_wait 重新打开：驱动支持不等于本 wrapper
+    * 能兑现语义，见 wrapper_device.c 里那张表上方的说明。 */
+   exts->KHR_present_wait = false;
+   exts->KHR_present_id = false;
 
    // Needed by dxvk
    exts->EXT_transform_feedback = true;
