@@ -299,6 +299,12 @@ WRAPPER_AllocateMemory(VkDevice _device,
                        VkDeviceMemory* pMemory) {
     VK_FROM_HANDLE(wrapper_device, device, _device);
     struct wrapper_device_memory *mem;
+    /* 这个副本必须在函数入口就初始化：下面的 emulation 分支用 goto 直接跳到
+     * tracking，会跳过 fallback 块里的声明与赋值，那里读到的 allocationSize /
+     * memoryTypeIndex 是栈上的垃圾值，allocated_memory[垃圾下标] 就是一次越界写。 */
+    VkMemoryAllocateInfo allocate_info = *pAllocateInfo;
+    /* mem 在 emulation 失败路径上会被释放，解锁不能再用 mem->device。 */
+    struct wrapper_device *unlock_device = device;
     VkResult result;
 
     bool debug = should_log_memory_debug();
@@ -337,8 +343,10 @@ WRAPPER_AllocateMemory(VkDevice _device,
     result = wrapper_device_memory_create(device, pAllocator, &mem);
     if (result != VK_SUCCESS) {
         vk_error(device, result);
+        /* mem 为 NULL，out 里的解锁只能用 unlock_device。 */
         goto out;
     }
+    unlock_device = mem->device;
 
     if (debug) WLOGD("Trying dmabuf");
     result = wrapper_allocate_memory_dmabuf(device, pAllocateInfo,
@@ -367,20 +375,24 @@ WRAPPER_AllocateMemory(VkDevice _device,
     }
 
 out:
-    simple_mtx_unlock(&mem->device->resource_mutex);
+    /* mem 在上面的失败分支里已经被 wrapper_device_memory_destroy 释放，
+     * 不能再从 mem->device 取互斥量。 */
+    simple_mtx_unlock(&unlock_device->resource_mutex);
     if (debug) WLOGD("vkAllocateMemory returned %d", result);
     goto tracking;
 
 fallback:
     if (debug) WLOGD("Dispatching to vkAllocateMemory (not emulating AllocateMemory)");
-    VkMemoryAllocateInfo allocate_info = *pAllocateInfo;
+    allocate_info = *pAllocateInfo;
     result = CHECK(AllocateMemory(_device, &allocate_info, pAllocator, pMemory));
     if (debug) WLOGD("vkAllocateMemory returned %d", result);
 
 tracking:
     if (result == VK_SUCCESS) {
         allocations++;
-        if (allocate_info.allocationSize != 0xFFFFFFFFu) {
+        if (allocate_info.allocationSize != 0xFFFFFFFFu &&
+            allocate_info.memoryTypeIndex <
+               sizeof(allocated_memory) / sizeof(allocated_memory[0])) {
             allocated_memory[allocate_info.memoryTypeIndex] += allocate_info.allocationSize;
         }
     }
