@@ -232,10 +232,13 @@ WRAPPER_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&device->resource_mutex, mtx_plain);
    device->physical = physical_device;
 
+   /* 同 instance 侧的理由：mask 里 CreateSwapchainKHR / QueuePresentKHR 等也是直通
+    * 底层的 trampoline，先装 wrapper 就把这些格子占了，交换链会直接交给 Mali，
+    * 而我们自己实现的 wsi 交换链（wayland + AHB）就永远进不去。 */
    vk_device_dispatch_table_from_entrypoints(
-      &dispatch_table, &wrapper_device_entrypoints, true);
+      &dispatch_table, &wsi_device_entrypoints, true);
    vk_device_dispatch_table_from_entrypoints(
-      &dispatch_table, &wsi_device_entrypoints, false);
+      &dispatch_table, &wrapper_device_entrypoints, false);
    vk_device_dispatch_table_from_entrypoints(
       &dispatch_table, &wrapper_device_trampolines, false);
 

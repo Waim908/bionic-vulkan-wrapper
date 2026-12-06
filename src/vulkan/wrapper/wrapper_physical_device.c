@@ -119,10 +119,14 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
 
       struct vk_physical_device_dispatch_table dispatch_table;
+      /* 同 instance 侧：wine 解析 GetPhysicalDeviceSurface* 走的是
+       * vk_icdGetPhysicalDeviceProcAddr，也就是这张表。先装 wrapper 的 passthrough
+       * 会把 surface support/capabilities/formats/present modes 全占了，
+       * wsi 只能补空位，于是一个 wayland surface 去问底层驱动，必然得到 VK_FALSE。 */
       vk_physical_device_dispatch_table_from_entrypoints(
-         &dispatch_table, &wrapper_physical_device_entrypoints, true);
+         &dispatch_table, &wsi_physical_device_entrypoints, true);
       vk_physical_device_dispatch_table_from_entrypoints(
-         &dispatch_table, &wsi_physical_device_entrypoints, false);
+         &dispatch_table, &wrapper_physical_device_entrypoints, false);
       vk_physical_device_dispatch_table_from_entrypoints(
          &dispatch_table, &wrapper_physical_device_trampolines, false);
 

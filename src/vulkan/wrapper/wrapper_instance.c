@@ -255,10 +255,17 @@ WRAPPER_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    if (!instance)
       return vk_error(NULL, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   /* wsi 必须先装、wrapper 的 passthrough 后装（只补空缺）：
+    * make_mask.py 把 GetPhysicalDeviceSurface* / DestroySurfaceKHR 也登记成了直通
+    * 底层的 trampoline，先装 wrapper 的话这些格子就被直通占掉，wsi 只能补剩下的。
+    * 而 wayland surface 是 wrapper 自己造的，直通给底层驱动只会得到 VK_FALSE
+    * （surface 不是它认识的对象），DXVK 的 Presenter::createSurface 就会判定不支持。
+    * from_entrypoints 用 overwrite=true 时会 memset 整张表再填，所以只能靠调换顺序，
+    * 不能给 wsi 传 true。 */
    vk_instance_dispatch_table_from_entrypoints(
-      &dispatch_table, &wrapper_instance_entrypoints, true);
+      &dispatch_table, &wsi_instance_entrypoints, true);
    vk_instance_dispatch_table_from_entrypoints(
-      &dispatch_table, &wsi_instance_entrypoints, false);
+      &dispatch_table, &wrapper_instance_entrypoints, false);
 
    result = vk_instance_init(&instance->vk, supported_instance_extensions,
                              &dispatch_table, pCreateInfo,
