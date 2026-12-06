@@ -202,6 +202,13 @@ spirv_tools_opt_lib = cpp.find_library('SPIRV-Tools-opt', dirs: spirv_tools_lib_
 spirv_tools_lib = cpp.find_library('SPIRV-Tools', dirs: spirv_tools_lib_dir, static: true)
 spirv_tools_inc = include_directories('include')
 
+adrenotools_lib = cpp.find_library('adrenotools', dirs: spirv_tools_lib_dir, static: true)
+linkernsbypass_lib = cpp.find_library('linkernsbypass', dirs: spirv_tools_lib_dir, static: true)
+
+adrenotools_deps = declare_dependency(
+  dependencies: [adrenotools_lib, linkernsbypass_lib],
+)
+
 spirv_tools_deps = declare_dependency(
   dependencies: [spirv_tools_opt_lib, spirv_tools_lib],
   include_directories: spirv_tools_inc,
@@ -214,7 +221,12 @@ libvulkan_wrapper = shared_library(
     inc_include,
     inc_src,
   ],
-  dependencies: [wrapper_deps, vulkan_wsi_deps, spirv_tools_deps],
+  dependencies: [wrapper_deps, vulkan_wsi_deps, spirv_tools_deps, adrenotools_deps],
   gnu_symbol_visibility: 'hidden',
   install: true,
+  # wrapper_instance.c 里 .KHR_wayland_surface 在
+  # #ifdef VK_USE_PLATFORM_WAYLAND_KHR 里；wine 的 wayland 驱动一定会请求它，
+  # 只编 android 平台时这个扩展名不存在，vkCreateInstance 直接 -7。
+  # 这里只借这个宏拿类型与扩展位，实现走 wsi_winfusion.c，不启用 meson 的 wayland 平台。
+  c_args: ['-DVK_USE_PLATFORM_WAYLAND_KHR'],
 )
