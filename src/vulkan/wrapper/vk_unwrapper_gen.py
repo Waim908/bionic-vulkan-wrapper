@@ -189,6 +189,8 @@ VK_TYPES_BLACKLIST = [
     'VkWin32KeyedMutexAcquireReleaseInfoKHR',
     'VkWin32KeyedMutexAcquireReleaseInfoNV',
     'VkWin32SurfaceCreateInfoKHR',
+    'VkXcbSurfaceCreateInfoKHR',
+    'VkXlibSurfaceCreateInfoKHR',
     # Too complex, and not needed
     # 'VkDeviceCreateInfo', # 2d array of cstrings
     # 'VkInstanceCreateInfo',
