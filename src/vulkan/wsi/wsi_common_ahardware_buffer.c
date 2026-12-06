@@ -382,6 +382,26 @@ wsi_configure_ahardware_buffer_image(
          : to_ahardware_buffer_format(info->create.format),
       .usage = ahardware_buffer_usage.androidHardwareBufferUsage |
                AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
+               /*
+                * 合成器是用 eglGetNativeClientBufferANDROID() 把这块 AHB 变成
+                * EGLImage 再采样的，而 EGL_ANDROID_get_native_client_buffer 要求
+                * 传入的 AHB 带 GPU_SAMPLED_IMAGE 位；缺这一位的分配，该函数直接
+                * 返回 NULL，合成器那边只看到一帧全黑，没有任何错误输出。
+                *
+                * 客户端（DXVK）建 swapchain 时只请求 COLOR_ATTACHMENT，驱动按
+                * VkImageUsage 推出来的 androidHardwareBufferUsage 里就没有这一位
+                * （vk_android.c 的 vk_image_usage_to_ahb_usage），所以必须由这里
+                * 补上。blit 那条路一直没出问题，是因为它的用法里没有任何一位能
+                * 映射成 AHB usage，最后落到了 GPU_SAMPLED_IMAGE 的兜底分支。
+                */
+               AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+               /* CPU 读写这两位不能按 blit 与否条件加上，直渲时同样要带：
+                * 少了它们 gralloc 会给压缩或 tiled 布局（合成器只接 linear），
+                * 而 header 里 modifier 又照 DRM_FORMAT_MOD_LINEAR 报，于是
+                * 合成器把 tiled 数据当线性读，画面全黑且两侧都不报错。
+                * 0001 的说明里已经写死了这条约束（探测与真实分配共用同一套
+                * usage），这里当初加条件反而把它破坏了：WSI_AHB_BLIT 一撤，
+                * 直渲就复现「窗口有内容(content=1)但一片黑」。 */
                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
                AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN,
    };
