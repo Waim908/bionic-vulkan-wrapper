@@ -1,8 +1,23 @@
 #include "wsi_common.h"
 #include "wsi_common_private.h"
 #include "vk_log.h"
+#include "drm-uapi/drm_fourcc.h"
 #include <android/hardware_buffer.h>
+#include <stdlib.h>
+
 #define AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM 5
+
+/*
+ * The modifier a swapchain image reports to a consumer that receives the
+ * AHardwareBuffer rather than a dma-buf.
+ *
+ * Only a linear allocation can be described by a pitch and a size, which is
+ * all the receiving side is told; a compressed allocation's stride field
+ * describes a macro-tile and means nothing as a row pitch. Samples are
+ * therefore allocated linear-only, and the modifier says so instead of
+ * carrying a private marker that a consumer would have to know about.
+ */
+#define WSI_AHB_MODIFIER DRM_FORMAT_MOD_LINEAR
 enum wsi_swapchain_blit_type
 wsi_get_ahardware_buffer_blit_type(const struct wsi_device *wsi,
                       const struct wsi_base_image_params *params,
@@ -12,11 +27,29 @@ wsi_get_ahardware_buffer_blit_type(const struct wsi_device *wsi,
    VkResult result;
    if (wsi->needs_blit)
       return WSI_SWAPCHAIN_IMAGE_BLIT;
+   /* 排障开关：设了就走 blit 那条路（渲染到私有的 optimal image，present
+    * 时每帧拷进 AHB）。用来把"画面异常"归因到 AHB 直渲还是合成器那一侧，
+    * 不用为了对比重新编一份 wrapper。 */
+   if (getenv("WSI_AHB_BLIT") != NULL)
+      return WSI_SWAPCHAIN_IMAGE_BLIT;
+   /* 探测必须用下面 wsi_configure_ahardware_buffer_image() 真正会申请的
+    * 格式和 usage，否则它回答的不是"这张 swapchain 能不能直接给 AHB 渲染"。
+    *
+    * 原来这里固定用 B8G8R8A8。这台 Unisoc/Mali 的 gralloc 在 BGRA 上叠
+    * CPU_READ_OFTEN|CPU_WRITE_OFTEN 直接分配失败，于是探测一路走到 return
+    * WSI_SWAPCHAIN_IMAGE_BLIT，把整条 swapchain 判成"需要 blit"：每帧
+    * present 都要跑一次全屏 CmdCopyImage 加两条 pipeline barrier，纯属白做。
+    * 而实际申请走的是 to_ahardware_buffer_format()，8888 系里只有调用方
+    * 明确要 BGRA 才给 BGRA，其余都是 RGBA，RGBA 加同一套 usage 是能分配的。
+    *
+    * CPU 那两个 flag 不能在这里去掉：usage 少了它们，gralloc 会给压缩或
+    * tiled 布局，合成器按线性只接 linear 分配，导入会直接失败。所以探测
+    * 与真实分配保持逐位一致。 */
    if (AHardwareBuffer_allocate(&(AHardwareBuffer_Desc){
       .width = 500,
       .height = 500,
       .layers = 1,
-      .format = AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM,
+      .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
       .usage = AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
                AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
@@ -93,8 +126,13 @@ wsi_create_ahardware_buffer_image_mem(const struct wsi_swapchain *chain,
    };
    result = wsi->GetAndroidHardwareBufferPropertiesANDROID(
       chain->device, image->ahardware_buffer, &ahardware_buffer_props);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      /* The allocation above already holds a reference; dropping the image
+       * without releasing it would leak one full surface per failed create. */
+      AHardwareBuffer_release(image->ahardware_buffer);
+      image->ahardware_buffer = NULL;
       return result;
+   }
    VkImageCreateInfo new_image_create_info = info->create;
    if (ahardware_buffer_format_props.externalFormat)
       new_image_create_info.flags &=
@@ -133,7 +171,7 @@ wsi_create_ahardware_buffer_image_mem(const struct wsi_swapchain *chain,
    if (result != VK_SUCCESS)
       return vk_errorf(NULL, result, "Failed to allocate memory");
    image->num_planes = 1;
-   image->drm_modifier = 1255;
+   image->drm_modifier = WSI_AHB_MODIFIER;
    return VK_SUCCESS;
 }
 
@@ -162,8 +200,11 @@ wsi_create_ahardware_buffer_blit_context(const struct wsi_swapchain *chain,
    };
    result = wsi->GetAndroidHardwareBufferPropertiesANDROID(
       chain->device, image->ahardware_buffer, &ahardware_buffer_props);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      AHardwareBuffer_release(image->ahardware_buffer);
+      image->ahardware_buffer = NULL;
       return result;
+   }
    const VkExternalFormatANDROID external_format = {
       .sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,
       .externalFormat = ahardware_buffer_format_props.externalFormat,
@@ -255,7 +296,7 @@ wsi_create_ahardware_buffer_blit_context(const struct wsi_swapchain *chain,
    if (result != VK_SUCCESS)
       return result;
    image->num_planes = 1;
-   image->drm_modifier = 1255;
+   image->drm_modifier = WSI_AHB_MODIFIER;
    return VK_SUCCESS;
 }
 
@@ -265,6 +306,11 @@ to_ahardware_buffer_format(VkFormat format) {
    case VK_FORMAT_B8G8R8A8_SRGB:
    case VK_FORMAT_B8G8R8A8_UNORM:
       return AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM;
+   case VK_FORMAT_R8G8B8A8_SRGB:
+   case VK_FORMAT_R8G8B8A8_UNORM:
+      /* 不少 SoC（比如 Unisoc/Mali）的 gralloc 不提供 BGRA，申请 BGRA 会被
+       * 归一化成 RGBA；DXVK 1.10 的 d3d9 对 X8R8G8B8 的首选也正是 RGBA。 */
+      return AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
    case VK_FORMAT_R5G6B5_UNORM_PACK16:
       return AHARDWAREBUFFER_FORMAT_R5G6B5_UNORM;
    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
