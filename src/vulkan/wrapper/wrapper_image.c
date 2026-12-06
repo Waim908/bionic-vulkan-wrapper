@@ -106,6 +106,13 @@ WRAPPER_DestroyImage(VkDevice _device,
                      const VkAllocationCallbacks* pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+
+   /* mesa 的 wsi（wsi_destroy_image）对没能建出来的 blit 资源会直接传
+    * VK_NULL_HANDLE：mesa 自家驱动都在 DestroyImage 里自己挡 NULL，而这里
+    * 是原样转给厂商驱动，Mali 会去解引用这个空句柄。空句柄一律就地返回。 */
+   if (_image == VK_NULL_HANDLE)
+      return;
+
    CHECKV(DestroyImage(_device, _image, pAllocator));
 
    struct wrapper_image* wimg = get_wrapper_image(device, _image);

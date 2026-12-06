@@ -418,6 +418,11 @@ WRAPPER_FreeMemory(VkDevice _device, VkDeviceMemory _memory,
     VK_FROM_HANDLE(wrapper_device, device, _device);
     struct wrapper_device_memory *mem;
 
+    /* 同 DestroyImage：wsi_swapchain_finish / wsi_destroy_image 会拿
+     * VK_NULL_HANDLE 来调，厂商驱动不解这个空句柄，必须在这里挡掉。 */
+    if (_memory == VK_NULL_HANDLE)
+        return;
+
     mem = wrapper_device_memory_from_handle(device, _memory);
     if (mem) {
         mem->alloc = pAllocator;
