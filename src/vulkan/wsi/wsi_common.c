@@ -145,8 +145,16 @@ wsi_device_init(struct wsi_device *wsi,
    };
    GetPhysicalDeviceProperties2(pdevice, &pdp2);
 
-   if (pddp.driverID == VK_DRIVER_ID_ARM_PROPRIETARY)
-      wsi->needs_blit = true;
+   /* 这个 wrapper 的 AHB 交换链是自己实现的（wsi_winfusion.c），直接把
+    * AHardwareBuffer import 成 VkImage，不做 mesa 的 blit 拷贝。
+    * 原来这里对 ARM 私有驱动（Mali）强制 needs_blit：那样
+    * wsi_configure_ahardware_buffer_image 会按 blit 分支把 AHB 分配成
+    * R8G8B8A8_UNORM 的拷贝目标，而客户端上报给合成器的 fourcc 是按
+    * 交换链 VkFormat 推出来的 ARGB8888，两边对不上，合成器直接拒缓冲
+    * （buffer layout mismatch: true format 1 ... header format 0x34325241）。
+    * 我们的上传/呈现路径自己保证格式一致，不需要这个 hack。 */
+   // if (pddp.driverID == VK_DRIVER_ID_ARM_PROPRIETARY)
+   //    wsi->needs_blit = true;
 
    wsi->maxImageDimension2D = pdp2.properties.limits.maxImageDimension2D;
    assert(pdp2.properties.limits.optimalBufferCopyRowPitchAlignment <= UINT32_MAX);
@@ -218,6 +226,7 @@ wsi_device_init(struct wsi_device *wsi,
    WSI_GET_CB(BindImageMemory);
    WSI_GET_CB(BeginCommandBuffer);
    WSI_GET_CB(CmdPipelineBarrier);
+   WSI_GET_CB(CmdBlitImage);
    WSI_GET_CB(CmdCopyImage);
    WSI_GET_CB(CmdCopyImageToBuffer);
    WSI_GET_CB(CreateBuffer);
@@ -235,6 +244,10 @@ wsi_device_init(struct wsi_device *wsi,
    WSI_GET_CB(FreeCommandBuffers);
    WSI_GET_CB(GetBufferMemoryRequirements);
    WSI_GET_CB(GetFenceStatus);
+   /* winfusion 的显式同步要用：把 present 那次 submit 的 fence 导出成 sync_file
+    * 交给合成器做服务端等待（见 wsi_winfusion.c 的 queue_present）。驱动不支持
+    * VK_KHR_external_fence_fd 时这里解析到 NULL，那条路自己会退回阻塞等待。 */
+   WSI_GET_CB(GetFenceFdKHR);
    WSI_GET_CB(GetImageDrmFormatModifierPropertiesEXT);
    WSI_GET_CB(GetImageMemoryRequirements);
    WSI_GET_CB(GetImageSubresourceLayout);
@@ -604,21 +617,32 @@ wsi_swapchain_finish(struct wsi_swapchain *chain)
    wsi_destroy_image_info(chain, &chain->image_info);
 
    if (chain->fences) {
-      for (unsigned i = 0; i < chain->image_count; i++)
-         chain->wsi->DestroyFence(chain->device, chain->fences[i], &chain->alloc);
+      for (unsigned i = 0; i < chain->image_count; i++) {
+         /* fences 数组是 wsi_CreateSwapchainKHR 预分配的，元素在第一次 present
+          * 时才建；从没 present 过的 swapchain 里全是空句柄。 */
+         if (chain->fences[i] != VK_NULL_HANDLE)
+            chain->wsi->DestroyFence(chain->device, chain->fences[i], &chain->alloc);
+      }
 
       vk_free(&chain->alloc, chain->fences);
    }
    if (chain->blit.semaphores) {
-      for (unsigned i = 0; i < chain->image_count; i++)
-         chain->wsi->DestroySemaphore(chain->device, chain->blit.semaphores[i], &chain->alloc);
+      for (unsigned i = 0; i < chain->image_count; i++) {
+         if (chain->blit.semaphores[i] != VK_NULL_HANDLE)
+            chain->wsi->DestroySemaphore(chain->device, chain->blit.semaphores[i], &chain->alloc);
+      }
 
       vk_free(&chain->alloc, chain->blit.semaphores);
    }
-   chain->wsi->DestroySemaphore(chain->device, chain->dma_buf_semaphore,
-                                &chain->alloc);
-   chain->wsi->DestroySemaphore(chain->device, chain->present_id_timeline,
-                                &chain->alloc);
+   /* 这两个 semaphore 只有显式同步与 present_id 路径才会建，普通 swapchain 上
+    * 一直是 VK_NULL_HANDLE。mesa 自家驱动都在各自的销毁函数里挡空句柄，而
+    * wrapper 是原样转给厂商驱动（Mali 会解引用空句柄），所以这里必须先判空。 */
+   if (chain->dma_buf_semaphore != VK_NULL_HANDLE)
+      chain->wsi->DestroySemaphore(chain->device, chain->dma_buf_semaphore,
+                                   &chain->alloc);
+   if (chain->present_id_timeline != VK_NULL_HANDLE)
+      chain->wsi->DestroySemaphore(chain->device, chain->present_id_timeline,
+                                   &chain->alloc);
 
    int cmd_pools_count = chain->blit.queue != VK_NULL_HANDLE ?
       1 : chain->wsi->queue_family_count;
@@ -859,11 +883,22 @@ wsi_destroy_image(const struct wsi_swapchain *chain,
       vk_free(&chain->alloc, image->blit.cmd_buffers);
    }
 
-   wsi->FreeMemory(chain->device, image->memory, &chain->alloc);
-   wsi->DestroyImage(chain->device, image->image, &chain->alloc);
-   wsi->DestroyImage(chain->device, image->blit.image, &chain->alloc);
-   wsi->FreeMemory(chain->device, image->blit.memory, &chain->alloc);
-   wsi->DestroyBuffer(chain->device, image->blit.buffer, &chain->alloc);
+   /* 顺序必须是先销毁 image、再释放它绑定的 memory。反过来厂商驱动会拿到
+    * 一段还绑着活 image 的 memory。
+    *
+    * 空句柄必须就地跳过：blit 路径没走过时 image->blit 里的成员全是空句柄。
+    * mesa 自家驱动都在各自的销毁函数里挡空句柄，而 wrapper 是原样转给厂商
+    * 驱动（Mali 会去解引用这个空句柄），所以这里要逐个判。 */
+   if (image->image != VK_NULL_HANDLE)
+      wsi->DestroyImage(chain->device, image->image, &chain->alloc);
+   if (image->memory != VK_NULL_HANDLE)
+      wsi->FreeMemory(chain->device, image->memory, &chain->alloc);
+   if (image->blit.image != VK_NULL_HANDLE)
+      wsi->DestroyImage(chain->device, image->blit.image, &chain->alloc);
+   if (image->blit.memory != VK_NULL_HANDLE)
+      wsi->FreeMemory(chain->device, image->blit.memory, &chain->alloc);
+   if (image->blit.buffer != VK_NULL_HANDLE)
+      wsi->DestroyBuffer(chain->device, image->blit.buffer, &chain->alloc);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -879,7 +914,11 @@ wsi_GetPhysicalDeviceSurfaceSupportKHR(VkPhysicalDevice physicalDevice,
 
    VkResult res = iface->get_support(surface, wsi_device,
                                      queueFamilyIndex, pSupported);
-   if (res == VK_SUCCESS) {
+   /* queue_supports_blit 是给 mesa 自己的 blit 路径用的（拷贝到线性 image、
+    * 读回等）。winfusion 的 wayland 交换链直接拿 AHardwareBuffer 给合成器，
+    * 一次 blit 都不做，所以不能拿这个掩码去否掉 presenting 支持——
+    * 否则 DXVK 的 Presenter::createSurface 会因为 supportStatus 为假直接失败。 */
+   if (res == VK_SUCCESS && surface->platform != VK_ICD_WSI_PLATFORM_WAYLAND) {
       bool blit = (wsi_device->queue_supports_blit & BITFIELD64_BIT(queueFamilyIndex)) != 0;
       *pSupported = (bool)*pSupported && blit;
    }
@@ -1532,7 +1571,16 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          swapchain->get_wsi_image(swapchain, image_index);
 
       VkQueue submit_queue = queue;
-      if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
+      /* blit.type 只表示"需要 blit"，command buffer 是另一回事：它由
+       * wsi_finish_create_blit_context() 分配，靠 info->finish_create 挂上，
+       * 而 finish_create 只有 wsi_configure_buffer_image() 和
+       * wsi_configure_image_blit_image() 会设。blit.type 与它各由不同的
+       * 调用方决定，将来加一条新的 blit 路径很容易只改前者。真出现
+       * "要 blit 但没备好 command buffer"，下面就会把 NULL 当
+       * pCommandBuffers 配 commandBufferCount = 1 交出去，是非法参数。
+       * 这里连指针本身一起判，退化成只消费 wait semaphore 的空提交。 */
+      if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT &&
+          image->blit.cmd_buffers != NULL) {
          if (swapchain->blit.queue == VK_NULL_HANDLE) {
             submit_info.commandBufferCount = 1;
             submit_info.pCommandBuffers =
@@ -2082,7 +2130,9 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                    image->blit.buffer,
                                    1, &buffer_image_copy);
-      } else {
+      } else if (info->create.format == VK_FORMAT_R8G8B8A8_UNORM ||
+                 info->create.format == VK_FORMAT_R8G8B8A8_SRGB) {
+         /* 与 AHB 同格式：原样拷贝，和以前完全一致。 */
          struct VkImageCopy image_copy = {
             .srcSubresource = {
                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -2107,6 +2157,40 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
                            image->blit.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            1, &image_copy);
+      } else {
+         /* 格式不同（典型是客户端要 B8G8R8A8，而 AHB 固定 RGBA，因为合成器
+          * 只按 RGBA 消费它）。vkCmdCopyImage 是原样拷字节、不做通道转换，
+          * 那样客户端渲的 B,G,R,A 会被当成 R,G,B,A 读出来，经 wrapper 出图的
+          * 一切（OpenGL 与 D3D）颜色全错。vkCmdBlitImage 按规范做格式转换。 */
+         const VkImageBlit image_blit = {
+            .srcSubresource = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .mipLevel = 0,
+               .baseArrayLayer = 0,
+               .layerCount = 1,
+            },
+            .srcOffsets = {
+               { 0, 0, 0 },
+               { info->create.extent.width, info->create.extent.height, 1 },
+            },
+            .dstSubresource = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .mipLevel = 0,
+               .baseArrayLayer = 0,
+               .layerCount = 1,
+            },
+            .dstOffsets = {
+               { 0, 0, 0 },
+               { info->create.extent.width, info->create.extent.height, 1 },
+            },
+         };
+
+         wsi->CmdBlitImage(image->blit.cmd_buffers[i],
+                           image->image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           image->blit.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &image_blit, VK_FILTER_NEAREST);
       }
 
       img_mem_barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;

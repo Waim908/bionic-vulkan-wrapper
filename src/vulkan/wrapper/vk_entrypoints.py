@@ -132,7 +132,10 @@ def print_param(command, param, mode='input', log='VK_CMD_LOG_UNCONDITIONAL', vk
             output.append(f"        for (uint32_t i = 0; i < {count}; i++) {{")
             output.append(f"            {log}(\"    {param.name}[%d]: {param.type} = %lx (id=%d)\", i, (int64_t){param.name}[i], cmd_id);");
             output.append(f"        }}")
-        elif param.num_pointers and not is_input and param.type not in ("void", "Display", "xcb_connection_t"):
+        # wl_display 与非 const 的 xcb_connection_t / Display 同类：都是外部库的
+        # 不透明对象，按 "out 指针" 解引用去打印 (int64_t)*p 编译不过
+        # （struct wl_display 不是算术类型），只能打印指针本身。
+        elif param.num_pointers and not is_input and param.type not in ("void", "Display", "xcb_connection_t", "wl_display"):
             output.append(f"        {log}(\"  {token}: *{param.name}: {param.type} = %lx (id=%d)\", (int64_t)*{param.name}, cmd_id);")
         elif param.num_pointers:
             output.append(f"        {log}(\"  {token}: {param.name}: {param.type}{'*' * param.num_pointers} = %lx (id=%d)\", (int64_t){param.name}, cmd_id);")
