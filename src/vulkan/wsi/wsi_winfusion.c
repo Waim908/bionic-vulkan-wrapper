@@ -36,6 +36,7 @@
 #include "winfusion-protocol/linux-explicit-synchronization-unstable-v1-client-protocol.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,6 +196,10 @@ struct wsi_winfusion_image {
    /* attach 之后到合成器 release 之前不能再拿来渲染。 */
    bool busy;
 
+   /* 已排进 present 工作线程、还没完成 GPU 等待和 commit。
+    * 主线程不能复用这张图，否则会和 worker 的 fence 等待打架。 */
+   bool pending;
+
    /* 这张图最后一次被 attach 出去的序号，越小越老。池子占满时挑最小的
     * 那张复用：它提交得最早，最不可能正被合成器采样。 */
    uint64_t present_seq;
@@ -283,6 +288,23 @@ struct wsi_winfusion_swapchain {
     * 说明合成器（或 wine 的 wayland 事件线程）还图太慢，acquire 只能去复用
     * 正在被采样的图，帧率被隐式同步拖住。 */
    uint64_t release_count;
+
+   /* 非 FIFO/sw 模式下，present 里的 GPU fence 等待可能让 CPU 阻塞到
+    * GPU 完成（PanVK kbase 的 vkGetFenceFdKHR 会先在 CPU 等 fence）。
+    * 把 export + commit 放到专用线程，主线程继续提交后续帧，合成器仍
+    * 只在 GPU 完成后才收到 commit。镜像池最多 image_count 帧在飞。 */
+   bool use_async_present;
+   bool worker_started;
+   bool worker_stop;
+   bool lock_initialized;
+   bool cond_initialized;
+   pthread_t present_thread;
+   pthread_mutex_t lock;
+   pthread_cond_t cond;
+   uint32_t *pending_images;
+   uint32_t pending_head;
+   uint32_t pending_tail;
+   uint32_t pending_count;
 };
 
 static void
@@ -604,6 +626,28 @@ wsi_winfusion_swapchain_destroy(struct wsi_swapchain *drv_chain,
                                 const VkAllocationCallbacks *pAllocator)
 {
    struct wsi_winfusion_swapchain *chain = (struct wsi_winfusion_swapchain *)drv_chain;
+
+   if (chain->worker_started) {
+      pthread_mutex_lock(&chain->lock);
+      chain->worker_stop = true;
+      pthread_cond_broadcast(&chain->cond);
+      pthread_mutex_unlock(&chain->lock);
+      pthread_join(chain->present_thread, NULL);
+      chain->worker_started = false;
+   }
+   if (chain->cond_initialized) {
+      pthread_cond_destroy(&chain->cond);
+      chain->cond_initialized = false;
+   }
+   if (chain->lock_initialized) {
+      pthread_mutex_destroy(&chain->lock);
+      chain->lock_initialized = false;
+   }
+   if (chain->pending_images != NULL) {
+      vk_free2(&drv_chain->alloc, pAllocator, chain->pending_images);
+      chain->pending_images = NULL;
+   }
+
    /* 还挂着的 frame 回调属于这个 surface，swapchain 先走时要自己销掉，
     * 否则它会在 chain 释放之后才回调。 */
    if (chain->fifo_frame != NULL) {
@@ -785,105 +829,12 @@ wsi_winfusion_export_frame_fence(struct wsi_winfusion_swapchain *chain,
 }
 
 static VkResult
-wsi_winfusion_swapchain_acquire_next_image(struct wsi_swapchain *drv_chain,
-                                           const VkAcquireNextImageInfoKHR *info,
-                                           uint32_t *image_index)
+wsi_winfusion_commit_present(struct wsi_winfusion_swapchain *chain,
+                             uint32_t image_index)
 {
-   struct wsi_winfusion_swapchain *chain = (struct wsi_winfusion_swapchain *)drv_chain;
-
-   WF_WSI_TRACE("acquire: next_image=%u", chain->next_image);
-
-   /* wine 的 wayland 线程读 socket 时会把属于本队列的 release 事件排进来，
-    * 这里只做「已排队事件的派发」，不碰 socket，不会和它抢读。
-    * 显示端断开时返回值无意义，直接忽略。 */
-   (void)wl_display_dispatch_queue_pending(chain->wl_display, chain->queue);
-
-   /* FIFO：先等上一帧被合成器取走。这才是垂直同步——wl_buffer.release 不行，
-    * 合成器在下一次 commit 替换缓冲时就还图，池子永远有空闲，压不住帧率。
-    *
-    * 轮询用 dispatch_queue_pending 而不是 dispatch_queue：wine 的 wayland
-    * 线程在读同一个 socket，直接 dispatch 会两边抢读，读乱的一方丢事件。
-    * 超时也放行，窗口被遮挡/最小化时合成器不发 frame 回调，不能把客户端卡死。 */
-   if (wsi_winfusion_wants_throttle(chain) && !chain->fifo_ready) {
-      uint32_t fifo_waited_us = 0;
-
-      while (!chain->fifo_ready && fifo_waited_us < WF_FIFO_WAIT_US) {
-         usleep(WF_FIFO_POLL_US);
-         fifo_waited_us += WF_FIFO_POLL_US;
-         (void)wl_display_dispatch_queue_pending(chain->wl_display, chain->queue);
-      }
-      if (!chain->fifo_ready) {
-         chain->fifo_ready = true;
-         if ((++chain->fifo_timeouts & 511) == 1)
-            WF_WSI_LOG("acquire: no frame callback in %u us, releasing throttle "
-                    "(timeouts %llu)", WF_FIFO_WAIT_US,
-                    (unsigned long long)chain->fifo_timeouts);
-      }
-   }
-
-   uint32_t waited_us = 0;
-   for (;;) {
-      for (uint32_t i = 0; i < chain->base.image_count; i++) {
-         const uint32_t index = (chain->next_image + i) % chain->base.image_count;
-         if (chain->images[index].busy)
-            continue;
-
-         chain->next_image = (index + 1) % chain->base.image_count;
-         *image_index = index;
-         return VK_SUCCESS;
-      }
-
-      /* 一张空闲的都没有。
-       *
-       * FIFO 的语义是「每一帧都要显示，队列满就等」：合成器还缓冲的频率
-       * 就是它的 repaint 频率，客户端必须被回压到这个节奏上，否则只能去
-       * 复用合成器正在读的那张。所以 FIFO 在这里等，其它模式直接往下走
-       * 到复用分支，保持不回压。
-       *
-       * 等不到就退化成复用（宁可撕裂，也不让主循环永久卡死）。 */
-      if (chain->present_mode != VK_PRESENT_MODE_FIFO_KHR ||
-          waited_us >= WF_FIFO_WAIT_US)
-         break;
-
-      usleep(WF_FIFO_POLL_US);
-      waited_us += WF_FIFO_POLL_US;
-      (void)wl_display_dispatch_queue_pending(chain->wl_display, chain->queue);
-   }
-
-   /* 全部在合成器手里：复用提交最早的那张，宁可撕裂也不阻塞主循环。
-    *
-    * 不开垂直同步时这是常态，所以它归 trace 档：默认一个字都不写，抬到
-    * trace 也只按 512 次一档。总量看销毁时那行汇总。 */
-   uint32_t oldest = 0;
-   for (uint32_t i = 1; i < chain->base.image_count; i++) {
-      if (chain->images[i].present_seq < chain->images[oldest].present_seq)
-         oldest = i;
-   }
-
-   if ((++chain->starved & 511) == 1) {
-      WF_WSI_TRACE("acquire: no free image, reusing %u (starved %llu times)",
-              oldest, (unsigned long long)chain->starved);
-   }
-   *image_index = oldest;
-   chain->next_image = (oldest + 1) % chain->base.image_count;
-   return VK_SUCCESS;
-}
-
-static VkResult
-wsi_winfusion_swapchain_queue_present(struct wsi_swapchain *drv_chain,
-                                      uint32_t image_index,
-                                      uint64_t present_id,
-                                      const VkPresentRegionKHR *damage)
-{
-   struct wsi_winfusion_swapchain *chain = (struct wsi_winfusion_swapchain *)drv_chain;
-
-   WF_WSI_TRACE("present: image %u", image_index);
-
-   if (image_index >= chain->base.image_count)
-      return VK_ERROR_OUT_OF_DATE_KHR;
-
    struct wsi_winfusion_image *image = &chain->images[image_index];
-   if (!image->buffer)
+
+   if (image->buffer == NULL)
       return VK_ERROR_OUT_OF_DATE_KHR;
 
    /* 让"这一帧画完了"这件事传到合成器，但**不要在客户端等**。
@@ -961,7 +912,7 @@ wsi_winfusion_swapchain_queue_present(struct wsi_swapchain *drv_chain,
                      (int32_t)chain->extent.width, (int32_t)chain->extent.height);
    /* FIFO 时在 commit 之前挂一个 frame 回调：合成器把这次 commit 真正上屏时
     * 才回调，acquire 用它把产出压到 repaint 节奏。必须在 commit 之前申请，
-    * 回调才对应这一帧。 */
+    * 回调才对应这一帧。异步 present 只用于非节流模式，不会走到这里。 */
    if (wsi_winfusion_wants_throttle(chain)) {
       if (chain->fifo_frame != NULL)
          wl_callback_destroy(chain->fifo_frame);
@@ -973,6 +924,200 @@ wsi_winfusion_swapchain_queue_present(struct wsi_swapchain *drv_chain,
    wl_surface_commit(chain->wl_surface);
    /* 不在这里等合成器：flush 一下把请求推出去，release 事件回来时清 busy。 */
    wl_display_flush(chain->wl_display);
+
+   return VK_SUCCESS;
+}
+
+static void *
+wsi_winfusion_present_thread(void *data)
+{
+   struct wsi_winfusion_swapchain *chain = data;
+
+   for (;;) {
+      uint32_t image_index;
+      VkResult result;
+
+      pthread_mutex_lock(&chain->lock);
+      while (chain->pending_count == 0 && !chain->worker_stop)
+         pthread_cond_wait(&chain->cond, &chain->lock);
+      if (chain->worker_stop) {
+         pthread_mutex_unlock(&chain->lock);
+         break;
+      }
+
+      image_index = chain->pending_images[chain->pending_head];
+      chain->pending_head =
+         (chain->pending_head + 1) % chain->base.image_count;
+      chain->pending_count--;
+      pthread_mutex_unlock(&chain->lock);
+
+      result = wsi_winfusion_commit_present(chain, image_index);
+      if (result != VK_SUCCESS)
+         WF_WSI_ERR("present worker: commit image %u failed, VkResult %d",
+                    image_index, result);
+
+      pthread_mutex_lock(&chain->lock);
+      chain->images[image_index].pending = false;
+      pthread_cond_broadcast(&chain->cond);
+      pthread_mutex_unlock(&chain->lock);
+   }
+
+   return NULL;
+}
+
+static VkResult
+wsi_winfusion_swapchain_acquire_next_image(struct wsi_swapchain *drv_chain,
+                                           const VkAcquireNextImageInfoKHR *info,
+                                           uint32_t *image_index)
+{
+   struct wsi_winfusion_swapchain *chain = (struct wsi_winfusion_swapchain *)drv_chain;
+
+   WF_WSI_TRACE("acquire: next_image=%u", chain->next_image);
+
+   /* wine 的 wayland 线程读 socket 时会把属于本队列的 release 事件排进来，
+    * 这里只做「已排队事件的派发」，不碰 socket，不会和它抢读。
+    * 显示端断开时返回值无意义，直接忽略。 */
+   (void)wl_display_dispatch_queue_pending(chain->wl_display, chain->queue);
+
+   /* FIFO：先等上一帧被合成器取走。这才是垂直同步——wl_buffer.release 不行，
+    * 合成器在下一次 commit 替换缓冲时就还图，池子永远有空闲，压不住帧率。
+    *
+    * 轮询用 dispatch_queue_pending 而不是 dispatch_queue：wine 的 wayland
+    * 线程在读同一个 socket，直接 dispatch 会两边抢读，读乱的一方丢事件。
+    * 超时也放行，窗口被遮挡/最小化时合成器不发 frame 回调，不能把客户端卡死。 */
+   if (wsi_winfusion_wants_throttle(chain) && !chain->fifo_ready) {
+      uint32_t fifo_waited_us = 0;
+
+      while (!chain->fifo_ready && fifo_waited_us < WF_FIFO_WAIT_US) {
+         usleep(WF_FIFO_POLL_US);
+         fifo_waited_us += WF_FIFO_POLL_US;
+         (void)wl_display_dispatch_queue_pending(chain->wl_display, chain->queue);
+      }
+      if (!chain->fifo_ready) {
+         chain->fifo_ready = true;
+         if ((++chain->fifo_timeouts & 511) == 1)
+            WF_WSI_LOG("acquire: no frame callback in %u us, releasing throttle "
+                    "(timeouts %llu)", WF_FIFO_WAIT_US,
+                    (unsigned long long)chain->fifo_timeouts);
+      }
+   }
+
+   uint32_t waited_us = 0;
+   uint32_t oldest = 0;
+   bool have_oldest = false;
+
+   for (;;) {
+      pthread_mutex_lock(&chain->lock);
+      for (uint32_t i = 0; i < chain->base.image_count; i++) {
+         const uint32_t index = (chain->next_image + i) % chain->base.image_count;
+         if (chain->images[index].busy || chain->images[index].pending)
+            continue;
+
+         chain->next_image = (index + 1) % chain->base.image_count;
+         pthread_mutex_unlock(&chain->lock);
+         *image_index = index;
+         return VK_SUCCESS;
+      }
+
+      /* 找一张没有排进 present worker 的 image。它可能还被合成器采样（busy），
+       * 但至少 worker 已经不再持有它的 fence；非 FIFO 模式下可以按老规矩复用。
+       * 全部都在 worker 队列里时没有这种候选，只能等 worker 腾出一张。 */
+      oldest = 0;
+      have_oldest = false;
+      for (uint32_t i = 0; i < chain->base.image_count; i++) {
+         if (chain->images[i].pending)
+            continue;
+         if (!have_oldest ||
+             chain->images[i].present_seq < chain->images[oldest].present_seq) {
+            oldest = i;
+            have_oldest = true;
+         }
+      }
+      pthread_mutex_unlock(&chain->lock);
+
+      /* 一张空闲的都没有。
+       *
+       * FIFO 的语义是「每一帧都要显示，队列满就等」：合成器还缓冲的频率
+       * 就是它的 repaint 频率，客户端必须被回压到这个节奏上，否则只能去
+       * 复用合成器正在读的那张。所以 FIFO 在这里等，其它模式直接往下走
+       * 到复用分支，保持不回压。
+       *
+       * 等不到就退化成复用（宁可撕裂，也不让主循环永久卡死）。 */
+      if (chain->present_mode != VK_PRESENT_MODE_FIFO_KHR && have_oldest)
+         break;
+      if (chain->present_mode == VK_PRESENT_MODE_FIFO_KHR &&
+          waited_us >= WF_FIFO_WAIT_US) {
+         if (have_oldest)
+            break;
+         oldest = 0;
+         have_oldest = true;
+         break;
+      }
+
+      usleep(WF_FIFO_POLL_US);
+      waited_us += WF_FIFO_POLL_US;
+      (void)wl_display_dispatch_queue_pending(chain->wl_display, chain->queue);
+   }
+
+   /* 全部在合成器手里：复用提交最早的那张，宁可撕裂也不阻塞主循环。
+    *
+    * 不开垂直同步时这是常态，所以它归 trace 档：默认一个字都不写，抬到
+    * trace 也只按 512 次一档。总量看销毁时那行汇总。 */
+   if ((++chain->starved & 511) == 1) {
+      WF_WSI_TRACE("acquire: no free image, reusing %u (starved %llu times)",
+              oldest, (unsigned long long)chain->starved);
+   }
+   *image_index = oldest;
+   chain->next_image = (oldest + 1) % chain->base.image_count;
+   return VK_SUCCESS;
+}
+
+static VkResult
+wsi_winfusion_swapchain_queue_present(struct wsi_swapchain *drv_chain,
+                                      uint32_t image_index,
+                                      uint64_t present_id,
+                                      const VkPresentRegionKHR *damage)
+{
+   struct wsi_winfusion_swapchain *chain = (struct wsi_winfusion_swapchain *)drv_chain;
+
+   WF_WSI_TRACE("present: image %u", image_index);
+
+   if (image_index >= chain->base.image_count)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   struct wsi_winfusion_image *image = &chain->images[image_index];
+   if (!image->buffer)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+
+   if (chain->use_async_present) {
+      pthread_mutex_lock(&chain->lock);
+      while (!chain->worker_stop &&
+             (chain->images[image_index].pending ||
+              chain->pending_count >= chain->base.image_count)) {
+         pthread_cond_wait(&chain->cond, &chain->lock);
+      }
+      if (chain->worker_stop) {
+         pthread_mutex_unlock(&chain->lock);
+         return VK_ERROR_OUT_OF_DATE_KHR;
+      }
+
+      image->busy = true;
+      image->present_seq = ++chain->present_count;
+      image->pending = true;
+      chain->pending_images[chain->pending_tail] = image_index;
+      chain->pending_tail =
+         (chain->pending_tail + 1) % chain->base.image_count;
+      chain->pending_count++;
+      chain->submitted = image;
+      chain->submitted_count++;
+      pthread_cond_signal(&chain->cond);
+      pthread_mutex_unlock(&chain->lock);
+      return VK_SUCCESS;
+   }
+
+   VkResult result = wsi_winfusion_commit_present(chain, image_index);
+   if (result != VK_SUCCESS)
+      return result;
 
    image->busy = true;
    image->present_seq = ++chain->present_count;
@@ -1086,6 +1231,7 @@ wsi_winfusion_swapchain_create(VkIcdSurfaceBase *icd_surface,
    chain->base.wait_for_present = NULL;
    chain->base.release_images = NULL;
    chain->base.set_present_mode = NULL;
+   chain->use_async_present = !wsi_winfusion_wants_throttle(chain);
 
    /* blit 模式下落地的那块 AHB 固定是 RGBA（合成器只按 RGBA 消费它，见
     * wsi_common_ahardware_buffer.c），客户端要的其它格式由 present 时的
@@ -1139,6 +1285,43 @@ wsi_winfusion_swapchain_create(VkIcdSurfaceBase *icd_surface,
       result = wsi_winfusion_import_buffer(chain, &chain->images[i]);
       if (result != VK_SUCCESS)
          goto fail;
+   }
+
+   {
+      int ret = pthread_mutex_init(&chain->lock, NULL);
+      if (ret != 0) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
+      chain->lock_initialized = true;
+
+      ret = pthread_cond_init(&chain->cond, NULL);
+      if (ret != 0) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
+      chain->cond_initialized = true;
+   }
+
+   if (chain->use_async_present) {
+      int ret;
+
+      chain->pending_images = vk_zalloc2(
+         &wsi_device->instance_alloc, pAllocator,
+         chain->base.image_count * sizeof(*chain->pending_images), 8,
+         VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (chain->pending_images == NULL) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
+
+      ret = pthread_create(&chain->present_thread, NULL,
+                           wsi_winfusion_present_thread, chain);
+      if (ret != 0) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
+      chain->worker_started = true;
    }
 
    WF_WSI_LOG("create_swapchain: ok, %u images, blit_type=%d format=%u drm_format=%#x "
