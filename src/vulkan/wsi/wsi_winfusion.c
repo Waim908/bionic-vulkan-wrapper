@@ -766,11 +766,20 @@ wsi_winfusion_export_frame_fence(struct wsi_winfusion_swapchain *chain,
       .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
    };
 
-   if (wsi->GetFenceFdKHR(chain->base.device, &info, &fd) != VK_SUCCESS || fd < 0)
-      return -1;
+   VkResult result = wsi->GetFenceFdKHR(chain->base.device, &info, &fd);
 
+   /* Exporting a SYNC_FD fence has copy transference and resets the fence
+    * payload, even when the driver returns fd == -1 after waiting on the CPU
+    * (software sync types such as PanVK kbase do exactly this).  The fence in
+    * the swapchain slot can therefore never be waited on again.  Always
+    * destroy it and clear the slot so wsi_common creates a fresh fence on the
+    * next use; otherwise the next present of this image blocks forever in
+    * WaitForFences. */
    wsi->DestroyFence(chain->base.device, fence, &chain->base.alloc);
    chain->base.fences[image_index] = VK_NULL_HANDLE;
+
+   if (result != VK_SUCCESS || fd < 0)
+      return -1;
 
    return fd;
 }
