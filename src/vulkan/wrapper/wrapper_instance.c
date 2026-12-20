@@ -168,7 +168,11 @@ WRAPPER_EnumerateInstanceVersion(uint32_t* pApiVersion)
    if (!vulkan_library_init())
       return vk_error(NULL, VK_ERROR_INCOMPATIBLE_DRIVER);
 
-   return enumerate_instance_version(pApiVersion);
+   VkResult result = enumerate_instance_version(pApiVersion);
+   if (result == VK_SUCCESS && *pApiVersion > VK_HEADER_VERSION_COMPLETE)
+      *pApiVersion = VK_HEADER_VERSION_COMPLETE;
+
+   return result;
 }
 
 WRAPPER_EnumerateInstanceExtensionProperties(const char* pLayerName,
@@ -302,6 +306,8 @@ WRAPPER_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       wrapper_application_info.pEngineName = "wrapper";
    }
    enumerate_instance_version(&wrapper_application_info.apiVersion);
+   if (wrapper_application_info.apiVersion > VK_HEADER_VERSION_COMPLETE)
+      wrapper_application_info.apiVersion = VK_HEADER_VERSION_COMPLETE;
    wrapper_create_info.pApplicationInfo = &wrapper_application_info;
    wrapper_create_info.enabledExtensionCount = wrapper_enable_extension_count;
    wrapper_create_info.ppEnabledExtensionNames = wrapper_enable_extensions;

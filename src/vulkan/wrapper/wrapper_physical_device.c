@@ -363,12 +363,26 @@ WRAPPER_GetPhysicalDeviceFeatures2(VkPhysicalDevice physicalDevice,
    }
 }
 
+WRAPPER_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
+                                    VkPhysicalDeviceProperties* pProperties)
+{
+   VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
+   pdevice->dispatch_table.GetPhysicalDeviceProperties(
+      pdevice->dispatch_handle, pProperties);
+
+   if (pProperties->apiVersion > VK_HEADER_VERSION_COMPLETE)
+      pProperties->apiVersion = VK_HEADER_VERSION_COMPLETE;
+}
+
 WRAPPER_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
                                      VkPhysicalDeviceProperties2* pProperties)
 {
    VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
    pdevice->dispatch_table.GetPhysicalDeviceProperties2(
       pdevice->dispatch_handle, pProperties);
+
+   if (pProperties->properties.apiVersion > VK_HEADER_VERSION_COMPLETE)
+      pProperties->properties.apiVersion = VK_HEADER_VERSION_COMPLETE;
 
    vk_foreach_struct(prop, pProperties->pNext) {
       switch (prop->sType) {
